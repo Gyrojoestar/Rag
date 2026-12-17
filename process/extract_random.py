@@ -48,3 +48,4 @@ with Session() as session:
 
 df = pd.DataFrame(random_chunks, columns=["chunks", "company_name"])
 df.to_csv("random_chunks.csv", index=False)
+
