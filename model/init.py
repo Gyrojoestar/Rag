@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session
 
 from backend.database.conn import engine
 
-LLM_MODEL = "qwen2.5:7b"
+LLM_MODEL = "qwen3.5:4b-q4_k_m"
 RERANKER_MODEL = "BAAI/bge-reranker-base"
 checkpointer = MemorySaver()
 
@@ -215,18 +215,22 @@ def groundedness_node(state: AgentState) -> dict:
 
     context_block = "\n\n".join(reranked_contexts)
 
-    judge_prompt = SystemMessage(
+    judge_instructions = SystemMessage(
         content=(
             "You are a strict factual evaluator.\n"
             "Analyze the provided CONTEXT and determine if it contains enough factual evidence "
             "to answer the QUESTION.\n"
-            "Respond strictly with 'YES' or 'NO'. Do not explain.\n\n"
+            "Respond strictly with 'YES' or 'NO'. Do not explain."
+        )
+    )
+    judge_prompt = HumanMessage(
+        content=(
             f"QUESTION: {user_query}\n\n"
             f"CONTEXT:\n{context_block}"
         )
     )
 
-    response = llm.invoke([judge_prompt])
+    response = llm.invoke([judge_instructions, judge_prompt])
     judge_result = response.content.strip().upper()
 
     return {"is_grounded": "YES" in judge_result}
