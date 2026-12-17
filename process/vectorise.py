@@ -1,6 +1,9 @@
 import json
 from datetime import datetime
 from pathlib import Path
+import string
+import random
+import pandas as pd
 
 import PyPDF2
 from langchain_text_splitters import RecursiveCharacterTextSplitter

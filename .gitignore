@@ -9,3 +9,4 @@ __pycache__/
 cmd.txt
 test.py
 TODO.md
+*.csv
