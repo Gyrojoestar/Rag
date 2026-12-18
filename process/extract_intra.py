@@ -1,1 +1,1 @@
-# within the same doc. at least 50 chunks apart
+# within the same doc. at least 50 pages apart
