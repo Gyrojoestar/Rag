@@ -30,6 +30,8 @@ class AgentState(TypedDict):
 
 
 # ------ Tools ------
+
+# for Micro, like page number for a chunk
 def hybrid_search(query: str, top_k: int = 5) -> str:
     """Searches announcement documents using both semantic (dense) and keyword (sparse) search.
 
@@ -40,7 +42,7 @@ def hybrid_search(query: str, top_k: int = 5) -> str:
     # Dense search: find chunks whose meaning is closest to the query
     query_vector = vectorizer.encode(query, normalize_embeddings=True).tolist()
     dense_sql = text("""
-        SELECT d.id, d.chunk, a.company_name, a.title, a.broadcast_datetime
+        SELECT d.id, d.chunk, a.company_name, a.title, a.broadcast_datetime, d.page_num
         FROM documents d
         JOIN doc_artifacts a ON d.artifact_id = a.id
         ORDER BY d.embedding <=> CAST(:emb AS vector)
@@ -63,7 +65,7 @@ def hybrid_search(query: str, top_k: int = 5) -> str:
 
     # Sparse search SQL (uses the OR query)
     sparse_sql = text("""
-        SELECT d.id, d.chunk, a.company_name, a.title, a.broadcast_datetime
+        SELECT d.id, d.chunk, a.company_name, a.title, a.broadcast_datetime, d.page_num
         FROM documents d
         JOIN doc_artifacts a ON d.artifact_id = a.id
         WHERE d.tsv_content @@ to_tsquery('english', :q)
@@ -104,6 +106,7 @@ def hybrid_search(query: str, top_k: int = 5) -> str:
             f"Company: {row[2]}\n"
             f"Title: {row[3]}\n"
             f"Date: {row[4]}\n"
+            f"Page: {row[5]}\n"
             f"Content: {row[1]}"
         )
         results.append(formatted_chunk)
@@ -113,51 +116,94 @@ def hybrid_search(query: str, top_k: int = 5) -> str:
 
     return "\n\n---\n\n".join(results)
 
+AGGREGATION_METRICS = {
+    "announcements": "COUNT(DISTINCT a.id)",
+    "chunks": "COUNT(d.id)",
+}
+AGGREGATION_GROUPS = {
+    "company": "a.company_name",
+    "submitter": "a.submitted_by",
+    "designation": "a.designation",
+    "year": "EXTRACT(YEAR FROM a.broadcast_datetime)::INTEGER",
+    "page": "d.page_num",
+}
+AGGREGATION_FILTERS = {
+    "company": "a.company_name",
+    "submitter": "a.submitted_by",
+    "designation": "a.designation",
+    "title": "a.title",
+}
 
+# generic aggregation query tool
 @tool
-def sql_query(query_type: str, filter_value: str = "") -> str:
-    """Queries structured metadata from the doc_artifacts database.
+def aggregate_query(
+    metric: str,
+    group_by: str = "",
+    filter_by: str = "",
+    filter_value: str = "",
+) -> str:
+    """Aggregates announcement or chunk counts using supported metadata fields.
 
     Args:
-        query_type: One of 'count_by_company', 'recent_announcements', or 'filter_by_submitter'.
-        filter_value: Company name, submitter name, or search filter value.
+        metric: Count "announcements" or "chunks".
+        group_by: Optional "company", "submitter", "designation", "year", or "page".
+            Page grouping is only valid for chunk counts. Leave empty for a total.
+        filter_by: Optional "company", "submitter", "designation", or "title".
+        filter_value: Case-insensitive partial match used with filter_by.
     """
+    metric_expression = AGGREGATION_METRICS.get(metric)
+    if metric_expression is None:
+        raise ValueError("metric must be 'announcements' or 'chunks'.")
+
+    group_expression = None
+    if group_by:
+        group_expression = AGGREGATION_GROUPS.get(group_by)
+        if group_expression is None:
+            raise ValueError(
+                "group_by must be 'company', 'submitter', 'designation', 'year', or 'page'."
+            )
+        if group_by == "page" and metric != "chunks":
+            raise ValueError("page grouping is only supported for chunk counts.")
+
+    if bool(filter_by) != bool(filter_value.strip()):
+        raise ValueError("Provide both filter_by and filter_value, or neither.")
+
+    filter_expression = None
+    if filter_by:
+        filter_expression = AGGREGATION_FILTERS.get(filter_by)
+        if filter_expression is None:
+            raise ValueError(
+                "filter_by must be 'company', 'submitter', 'designation', or 'title'."
+            )
+
+    selected_group = f"{group_expression} AS group_value, " if group_expression else ""
+    where_clause = f"WHERE {filter_expression} ILIKE :filter_value" if filter_expression else ""
+    group_clause = f"GROUP BY {group_expression}" if group_expression else ""
+    sql = text(f"""
+        SELECT {selected_group}{metric_expression} AS total
+        FROM doc_artifacts a
+        LEFT JOIN documents d ON d.artifact_id = a.id
+        {where_clause}
+        {group_clause}
+        ORDER BY total DESC;
+    """)
+    params = {"filter_value": f"%{filter_value.strip()}%"} if filter_expression else {}
+
     with Session(engine) as session:
-        if query_type == "count_by_company":
-            sql = text("""
-                SELECT company_name, COUNT(*) as total 
-                FROM doc_artifacts 
-                WHERE company_name ILIKE :val 
-                GROUP BY company_name;
-            """)
-            rows = session.execute(sql, {"val": f"%{filter_value}%"}).fetchall()
-            return "\n".join([f"{row[0]}: {row[1]} announcements" for row in rows]) or "No records found."
+        rows = session.execute(sql, params).fetchall()
 
-        elif query_type == "recent_announcements":
-            sql = text("""
-                SELECT title, company_name, broadcast_datetime 
-                FROM doc_artifacts 
-                ORDER BY broadcast_datetime DESC 
-                LIMIT 5;
-            """)
-            rows = session.execute(sql).fetchall()
-            return "\n".join([f"- [{row[2]}] {row[1]}: {row[0]}" for row in rows])
+    if group_expression:
+        if not rows:
+            return "No matching records."
+        return "\n".join(
+            f"{row[0] if row[0] is not None else 'Unknown'}: {row[1]} {metric}"
+            for row in rows
+        )
 
-        elif query_type == "filter_by_submitter":
-            sql = text("""
-                SELECT title, company_name, designation 
-                FROM doc_artifacts 
-                WHERE submitted_by ILIKE :val 
-                LIMIT 10;
-            """)
-            rows = session.execute(sql, {"val": f"%{filter_value}%"}).fetchall()
-            return "\n".join([f"- {row[1]} ({row[2]}): {row[0]}" for row in rows]) or "No records found."
-
-        else:
-            return "Invalid query_type specified."
+    return f"Total {metric}: {rows[0][0]}"
 
 
-tools = [hybrid_search, sql_query]
+tools = [hybrid_search, aggregate_query]
 
 # ------ LLM ------
 llm = ChatOllama(model=LLM_MODEL, temperature=0, verbose=True)

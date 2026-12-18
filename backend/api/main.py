@@ -12,7 +12,12 @@ from pydantic import BaseModel
 from backend.database.conn import insert_document_with_hybrid_tokens, find_ref_by_hash
 from model.init import app as rag_graph
 from model.init import vectorizer
-from process.vectorise import PDF_DIRECTORY, chunker, extract_pdf_text, remove_duplicate_chunks
+from process.vectorise import (
+    PDF_DIRECTORY,
+    chunk_pages,
+    extract_pdf_text,
+    remove_duplicate_chunks,
+)
 
 from fastapi.middleware.cors import CORSMiddleware
 from langgraph.errors import GraphRecursionError
@@ -60,18 +65,20 @@ def ingest_pdf(job_id: str, pdf_path: Path, metadata: dict) -> None:
         # Text processing pipeline:
         
         # Get the text out of the PDF
-        document_text = extract_pdf_text(pdf_path)
-        if not document_text.strip():
+        page_texts, page_nums = extract_pdf_text(pdf_path)
+        if not page_texts:
             raise ValueError("PDF has no extractable text")
 
         # Split the text into chunks
-        chunks = chunker.split_text(document_text)
+        chunks, chunk_page_nums = chunk_pages(page_texts, page_nums)
 
         # Turn each chunk into a vector
         embeddings = vectorizer.encode(chunks, batch_size=32, normalize_embeddings=True)
 
         # Remove duplicate chunks and embeddings
-        chunks, embeddings = remove_duplicate_chunks(chunks, embeddings)
+        chunks, chunk_page_nums, embeddings = remove_duplicate_chunks(
+            chunks, chunk_page_nums, embeddings
+        )
         
         # Save everything to the vector database
         insert_document_with_hybrid_tokens(
@@ -83,6 +90,7 @@ def ingest_pdf(job_id: str, pdf_path: Path, metadata: dict) -> None:
             designation=metadata["designation"],
             content_hash=metadata["content_hash"],
             chunks=chunks,
+            page_nums=chunk_page_nums,
             embeddings=embeddings,
         )
 

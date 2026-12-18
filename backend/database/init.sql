@@ -11,6 +11,7 @@ CREATE TABLE IF NOT EXISTS doc_artifacts (
 CREATE TABLE IF NOT EXISTS documents (
    id BIGSERIAL PRIMARY KEY,
    chunk TEXT NOT NULL,
+   page_num INTEGER NOT NULL,
    embedding vector(384) NOT NULL,
    artifact_id UUID NOT NULL REFERENCES doc_artifacts(id) ON DELETE CASCADE,
    tsv_content tsvector GENERATED ALWAYS AS (to_tsvector('english', chunk)) STORED -- normalise the chunk text for comparison later 

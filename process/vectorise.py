@@ -39,10 +39,16 @@ chunker = RecursiveCharacterTextSplitter(
 )
 
 # Drop repeated chunks inside one document
-def remove_duplicate_chunks(chunks: list[str], embeddings) -> tuple:
+def remove_duplicate_chunks(
+    chunks: list[str], page_nums: list[int], embeddings
+) -> tuple[list[str], list[int], list]:
     """Keep only the first copy of each chunk, ignoring case and extra whitespace."""
+    if not (len(chunks) == len(page_nums) == len(embeddings)):
+        raise ValueError("Chunks, page numbers, and embeddings must have matching lengths.")
+
     seen_texts = set()
     unique_chunks = []
+    unique_page_nums = []
     unique_embeddings = []
 
     for index in range(len(chunks)):
@@ -51,16 +57,18 @@ def remove_duplicate_chunks(chunks: list[str], embeddings) -> tuple:
         # Normalise so not case sensitive and ignore extra whitespace
         normalised_text = " ".join(chunk.lower().split())
 
-        if normalised_text in seen_texts:
+        page_chunk_key = (page_nums[index], normalised_text)
+        if page_chunk_key in seen_texts:
             continue  # already stored this one, skip it
 
-        seen_texts.add(normalised_text)
+        seen_texts.add(page_chunk_key)
         unique_chunks.append(chunk)
+        unique_page_nums.append(page_nums[index])
         unique_embeddings.append(embeddings[index])
 
-    return unique_chunks, unique_embeddings
+    return unique_chunks, unique_page_nums, unique_embeddings
 
-def extract_pdf_text(pdf_path: Path) -> str:
+def extract_pdf_text(pdf_path: Path) -> tuple[list[str], list[int]]:
     with pdf_path.open("rb") as file:
         pdf_reader = PyPDF2.PdfReader(file)
 
@@ -69,14 +77,31 @@ def extract_pdf_text(pdf_path: Path) -> str:
             raise ValueError("PDF is encrypted")
 
         page_texts = []
-        for page in pdf_reader.pages:
-            page_text = page.extract_text() or ""
+        page_nums = []
+        for page_num, page in enumerate(pdf_reader.pages, start=1):
+            text = page.extract_text() or ""
             # Postgres can't store NUL characters, so remove them
-            page_text = page_text.replace("\x00", "")
-            page_texts.append(page_text)
+            text = text.replace("\x00", "")
+            if text.strip():
+                page_texts.append(text)
+                page_nums.append(page_num)
 
-        # Join with a newline so words from different pages don't merge
-        return "\n".join(page_texts)
+        return page_texts, page_nums
+
+
+def chunk_pages(page_texts: list[str], page_nums: list[int]) -> tuple[list[str], list[int]]:
+    if len(page_texts) != len(page_nums):
+        raise ValueError("Page texts and page numbers must have matching lengths.")
+
+    chunks = []
+    chunk_page_nums = []
+    # add page number to corresponding index of chunk in another list
+    for page_text, page_num in zip(page_texts, page_nums):
+        page_chunks = chunker.split_text(page_text)
+        chunks.extend(page_chunks)
+        chunk_page_nums.extend([page_num] * len(page_chunks))
+
+    return chunks, chunk_page_nums
 
 
 def load_metadata_index(metadata_path: Path) -> dict:
@@ -122,13 +147,15 @@ def process_pdf_for_storage(pdf_path: Path, metadata_by_pdf: dict) -> None:
         designation,
     ) = validate_and_load_metadata(pdf_path, metadata_by_pdf)
 
-    document_text = extract_pdf_text(pdf_path)
-    if not document_text.strip():
+    page_texts, page_nums = extract_pdf_text(pdf_path)
+    if not page_texts:
         raise ValueError(f"CRITICAL ERROR: PDF '{pdf_path.name}' yielded zero extractable text.")
 
-    chunks = chunker.split_text(document_text)
+    chunks, chunk_page_nums = chunk_pages(page_texts, page_nums)
     embeddings = vectorizer.encode(chunks, batch_size=32, normalize_embeddings=True)
-    chunks, embeddings = remove_duplicate_chunks(chunks, embeddings)
+    chunks, chunk_page_nums, embeddings = remove_duplicate_chunks(
+        chunks, chunk_page_nums, embeddings
+    )
 
     content_hash = hashlib.sha256(pdf_path.read_bytes()).hexdigest()
 
@@ -141,6 +168,7 @@ def process_pdf_for_storage(pdf_path: Path, metadata_by_pdf: dict) -> None:
         designation=designation,
         content_hash=content_hash,
         chunks=chunks,
+        page_nums=chunk_page_nums,
         embeddings=embeddings,
     )
 

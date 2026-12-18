@@ -21,8 +21,12 @@ def insert_document_with_hybrid_tokens(
     designation: str,
     content_hash: str,
     chunks: list[str],
+    page_nums: list[int],
     embeddings: list
 ):
+    if not (len(chunks) == len(page_nums) == len(embeddings)):
+        raise ValueError("Chunks, page numbers, and embeddings must have matching lengths.")
+
     with Session(engine) as session:
         # Insert Parent Artifact
         insert_artifact_sql = text("""
@@ -71,14 +75,15 @@ def insert_document_with_hybrid_tokens(
         
         # Insert Chunks
         insert_chunk_sql = text("""
-            INSERT INTO documents (artifact_id, chunk, embedding)
-            VALUES (:artifact_id, :chunk, CAST(:embedding AS vector));
+            INSERT INTO documents (artifact_id, chunk, page_num, embedding)
+            VALUES (:artifact_id, :chunk, :page_num, CAST(:embedding AS vector));
         """)
 
-        for chunk, emb in zip(chunks, embeddings):
+        for chunk, page_num, emb in zip(chunks, page_nums, embeddings):
             session.execute(insert_chunk_sql, {
                 "artifact_id": returned_id,
                 "chunk": chunk,
+                "page_num": page_num,
                 "embedding": str(emb.tolist())
             })
             
