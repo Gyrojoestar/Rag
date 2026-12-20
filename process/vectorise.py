@@ -19,8 +19,8 @@ METADATA_PATH = PROJECT_ROOT / "config" / "blue_chips.json"
 PDF_DIRECTORY = PROJECT_ROOT / "data" / "raw_pdfs"
 
 chunker = RecursiveCharacterTextSplitter(
-    chunk_size=256,
-    chunk_overlap=50,
+    chunk_size=512,
+    chunk_overlap=80,
     length_function=len,
     is_separator_regex=False,
     separators=[
