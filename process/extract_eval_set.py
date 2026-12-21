@@ -11,13 +11,14 @@ from process.eval_filters import is_good_chunk, is_different_enough
 
 # Boolean flags
 EXTRACT_SIMILAR_FLAG = True
-EXTRACT_RANDOM_FLAG = False
-EXTRACT_INTRA_FLAG = False
+EXTRACT_RANDOM_FLAG = True
+EXTRACT_INTRA_FLAG = True
 
 SIMILAR_CHUNK_PAIR_COUNT = 50
 INTRA_CHUNK_PAIR_COUNT = 70
 RANDOM_CHUNK_COUNT = 70
 MAX_ATTTEMPT = 2000
+POOL_SIZE = 200
 
 
 def extract_similar() -> None:
@@ -43,30 +44,7 @@ def extract_similar() -> None:
                                         JOIN doc_artifacts da ON d.artifact_id = da.id
                                         ORDER BY RANDOM() LIMIT 1
                                         """)).fetchone()
-            plan = (
-                session.execute(
-                    text("""
-                EXPLAIN (ANALYZE, BUFFERS)
-                SELECT d.id, d.artifact_id, d.chunk, da.company_name, d.page_num, 1 - (d.embedding <=> CAST(:target_embedding AS vector)) AS similarity
-                                                        FROM documents d
-                                                        JOIN doc_artifacts da ON d.artifact_id = da.id
-                                                        WHERE d.id != :random_chunk_1_id
-                                                            AND da.company_name != :random_chunk_1_company
-                                                        ORDER BY d.embedding <=> :target_embedding ASC
-                                                        LIMIT 1
-                """),
-                    {
-                        "random_chunk_1_id": random_chunk_1[0],
-                        "random_chunk_1_company": random_chunk_1[3],
-                        "target_embedding": random_chunk_1[5],
-                    },
-                )
-                .scalars()
-                .all()
-            )
-
-            print("\n".join(plan))
-            most_similar_chunk = session.execute(
+            most_similar_chunks = session.execute(
                 text("""
                                         SELECT d.id, d.artifact_id, d.chunk, da.company_name, d.page_num, 1 - (d.embedding <=> CAST(:target_embedding AS vector)) AS similarity
                                         FROM documents d
@@ -74,19 +52,25 @@ def extract_similar() -> None:
                                         WHERE d.id != :random_chunk_1_id
                                             AND da.company_name != :random_chunk_1_company
                                         ORDER BY d.embedding <=> :target_embedding ASC
-                                        LIMIT 1
+                                        LIMIT :POOL_SIZE
                                         """),
                 {
                     "random_chunk_1_id": random_chunk_1[0],
                     "random_chunk_1_company": random_chunk_1[3],
-                    "target_embedding": random_chunk_1[5]
+                    "target_embedding": random_chunk_1[5],
+                    "POOL_SIZE": POOL_SIZE
                 },
-            ).fetchone()
-            if most_similar_chunk is None:
-                continue
-            if not is_good_chunk(random_chunk_1[2]) or not is_good_chunk(most_similar_chunk[2]):
-                continue
-            if not is_different_enough(random_chunk_1[2], most_similar_chunk[2]):
+            ).fetchall()
+            most_similar_chunk = None
+            for candidate in most_similar_chunks:
+                if not is_good_chunk(candidate[2]):
+                    continue
+                if not is_different_enough(candidate[2], random_chunk_1[2]):
+                    continue
+                most_similar_chunk = candidate
+                break
+            
+            if most_similar_chunk == None:
                 continue
             # Avoid ultra high similarity chunks with a difference of less than 0.05
             chunk_pairs.append(
@@ -131,7 +115,7 @@ def extract_random() -> None:
                             """),
                     {"company_name": company_name, "random_chunk_count": RANDOM_CHUNK_COUNT}
                 ).fetchone()
-                if not is_good_chunk(random_chunk[2]):
+                if not is_good_chunk(random_chunk[3]):
                     continue
                 random_chunks.append(
                     (
@@ -149,15 +133,15 @@ def extract_random() -> None:
         )
         df.to_csv("random_chunks.csv", index=False)
 
-def extract_intra() -> None:
+def extract_same_company() -> None:
     """one company one annual report"""
     if EXTRACT_INTRA_FLAG == False:
         print(f"extract_intra skipped...")
         return None
     attempts = 0
-    intra_chunk_pairs = []
+    nearest_same_company_chunk_pairs = []
     with Session(engine) as session:
-        while len(intra_chunk_pairs) < INTRA_CHUNK_PAIR_COUNT and attempts < MAX_ATTTEMPT:
+        while len(nearest_same_company_chunk_pairs) < INTRA_CHUNK_PAIR_COUNT and attempts < MAX_ATTTEMPT:
             attempts = attempts + 1
             random_chunk_1 = session.execute(text("""
                 SELECT d.id, d.artifact_id, d.chunk, da.company_name, d.page_num, d.embedding
@@ -165,45 +149,52 @@ def extract_intra() -> None:
                 JOIN doc_artifacts da ON d.artifact_id = da.id
                 ORDER BY RANDOM() LIMIT 1
             """)).fetchone()
-            random_intra_similar_chunk = session.execute(text("""
+            nearest_same_company_chunks = session.execute(text("""
                                                     SELECT d.id, d.artifact_id, d.chunk, da.company_name, d.page_num, 1 - (d.embedding <=> CAST(:target_embedding AS vector)) AS similarity
                                                     FROM documents d
                                                     JOIN doc_artifacts da ON d.artifact_id = da.id
                                                     WHERE d.id != :random_chunk_1_id
                                                         AND da.company_name = :random_chunk_1_company
                                                         AND ABS(d.page_num - :random_chunk_1_page_num) > 50
-                                                    ORDER BY RANDOM()
-                                                    LIMIT 1
+                                                    ORDER BY d.embedding <=> :target_embedding ASC
+                                                    LIMIT :POOL_SIZE
                                                     """), {
                 "random_chunk_1_id": random_chunk_1[0],
                 "random_chunk_1_company": random_chunk_1[3],
                 "random_chunk_1_page_num": random_chunk_1[4],
                 "target_embedding": str(random_chunk_1[5]),
+                "POOL_SIZE": POOL_SIZE,
             }
-                                                    ).fetchone()
-            if random_intra_similar_chunk is None:
+                                                    ).fetchall()
+            
+            nearest_same_company = None
+            for candidate in nearest_same_company_chunks:
+                if not is_good_chunk(candidate[2]):
+                    continue
+                if not is_different_enough(candidate[2], random_chunk_1[2]):
+                    continue
+                nearest_same_company = candidate
+                break
+            if nearest_same_company == None:
                 continue
-            if not is_good_chunk(random_chunk_1[2]) and not is_good_chunk(random_intra_similar_chunk[2]):
-                continue
-            if not is_different_enough(random_chunk_1[2], random_intra_similar_chunk[2]):
-                continue
-            intra_chunk_pairs.append(
+                
+            nearest_same_company_chunk_pairs.append(
                 (
                     random_chunk_1[0],
                     random_chunk_1[1],
                     random_chunk_1[3],
                     random_chunk_1[2],
                     random_chunk_1[4],
-                    random_intra_similar_chunk[0],
-                    random_intra_similar_chunk[1],
-                    random_intra_similar_chunk[3],
-                    random_intra_similar_chunk[2],
-                    random_intra_similar_chunk[4],
-                    random_intra_similar_chunk[5],
+                    nearest_same_company[0],
+                    nearest_same_company[1],
+                    nearest_same_company[3],
+                    nearest_same_company[2],
+                    nearest_same_company[4],
+                    nearest_same_company[5],
                 )
             )
         df = pd.DataFrame(
-            intra_chunk_pairs,
+            nearest_same_company_chunk_pairs,
             columns=[
                 "chunk_1_id",
                 "chunk_1_text",
@@ -223,4 +214,4 @@ def extract_intra() -> None:
 
 extract_similar()
 extract_random()
-extract_intra()
+extract_same_company()
