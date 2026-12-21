@@ -17,6 +17,7 @@ from collections import defaultdict
 import json
 from google import genai
 from transformers import WordpieceTokenizer
+import time
 
 from backend.database.conn import engine
 from process.query import get_company_names
@@ -26,6 +27,7 @@ MAX_COMPANY_COUNT = 5
 checkpointer = MemorySaver()
 JUDGE_MODEL = "gemini-3.5-flash-lite"
 client = genai.Client()
+TOP_K_CHUNKS = 5
 
 print("Loading embedding model...", flush=True)
 vectorizer = SentenceTransformer("sentence-transformers/all-MiniLM-L6-v2")
@@ -70,6 +72,7 @@ class CompanyList(BaseModel):
 llm = ChatOllama(
     model=LLM_MODEL, temperature=0, verbose=True, num_ctx=4096, reasoning=False
 )
+print(f"Loaded model: {LLM_MODEL}")
 # llm_with_tools = llm.bind_tools(tools)
 
 
@@ -144,7 +147,7 @@ def rerank_node(state: AgentState) -> dict:
         )
     reranked_chunks.sort(key=lambda x: x[4], reverse=True)
 
-    return {"reranked_chunks": reranked_chunks[:10]}
+    return {"reranked_chunks": reranked_chunks[:TOP_K_CHUNKS]}
 
 
 def answer_node(state: AgentState) -> dict:
@@ -161,6 +164,7 @@ def answer_node(state: AgentState) -> dict:
         return {"messages": [AIMessage(content=answer)]}
 
     print("Generating answer...", flush=True)
+    start_time = time.time()
     response = llm.invoke(
         [
             SystemMessage(content="""
@@ -172,6 +176,7 @@ def answer_node(state: AgentState) -> dict:
             ),
         ]
     )
+    print("Answer took", round(time.time() - start_time), "seconds", flush=True)
 
     return {"messages": [AIMessage(content=response.content)]}
 

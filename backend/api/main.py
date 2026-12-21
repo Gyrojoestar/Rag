@@ -14,6 +14,7 @@ from model.init import app as rag_graph
 from model.init import vectorizer
 from process.vectorise import (
     PDF_DIRECTORY,
+    build_embedding_text,
     chunk_pages,
     extract_pdf_text,
     remove_duplicate_chunks,
@@ -72,12 +73,20 @@ def ingest_pdf(job_id: str, pdf_path: Path, metadata: dict) -> None:
         # Split the text into chunks
         chunks, chunk_page_nums = chunk_pages(page_texts, page_nums)
 
-        # Turn each chunk into a vector
-        embeddings = vectorizer.encode(chunks, batch_size=32, normalize_embeddings=True)
+        texts_to_embed = [
+            build_embedding_text(metadata["company_name"], metadata["title"], chunk)
+            for chunk in chunks
+        ]
+        embeddings = vectorizer.encode(texts_to_embed)
+        chunk_text_embeddings = vectorizer.encode(
+            chunks, batch_size=32, normalize_embeddings=True
+        )
 
         # Remove duplicate chunks and embeddings
-        chunks, chunk_page_nums, embeddings = remove_duplicate_chunks(
-            chunks, chunk_page_nums, embeddings
+        chunks, chunk_page_nums, chunk_text_embeddings, embeddings = (
+            remove_duplicate_chunks(
+                chunks, chunk_page_nums, chunk_text_embeddings, embeddings
+            )
         )
         
         # Save everything to the vector database
